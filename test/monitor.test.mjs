@@ -1,13 +1,14 @@
-// Offline tests for the Worker logic. Mocks global fetch (Shopify feed, .js
-// endpoint, Telegram) and KV, then exercises the same scenarios as the original
-// Python tests. Run: npm test
+// Offline tests for the Shopify feeds, live stock checks and Telegram delivery.
 import assert from "node:assert";
-import { processAdded, processRestocked, isNotifiableVariant } from "../src/monitor.js";
+import { processAdded, processRestocked, isNotifiableVariant, runChecks } from "../src/monitor.js";
 
 // --- mock state -----------------------------------------------------------
 let CATALOG = {}; // collection -> [products]
 let LIVE = {}; // handle -> [available variant id strings]
+let STOCK = {}; // variant ID -> direct lookup response
+let LOOKUPS = [];
 let SENT = []; // captured Telegram payloads
+let FAIL_BATCH = 0;
 let FAIL_SEND = false; // when true, the Telegram POST responds non-2xx
 
 function findByHandle(handle) {
@@ -26,8 +27,14 @@ global.fetch = async (url, opts = {}) => {
   url = String(url);
   if (url.includes("/collections/") && url.includes("products.json")) {
     const coll = url.includes("new-arrivals") ? "new-arrivals" : "restocked-gems";
+    if (CATALOG[coll] === null) return resp("feed unavailable", false);
     const page = Number(new URL(url).searchParams.get("page") || "1");
     return resp({ products: page === 1 ? CATALOG[coll] || [] : [] });
+  }
+  if (url.includes("/variants/")) {
+    const id = url.split("/variants/")[1].replace(/\.js$/, "");
+    LOOKUPS.push(id);
+    return id in STOCK ? resp(STOCK[id]) : resp("unknown variant", false);
   }
   if (url.includes("/products/") && url.endsWith(".js")) {
     const handle = url.split("/products/")[1].replace(/\.js$/, "");
@@ -38,7 +45,8 @@ global.fetch = async (url, opts = {}) => {
   }
   if (opts.method === "POST") {
     SENT.push(JSON.parse(opts.body));
-    return resp(FAIL_SEND ? "rate limited" : "ok", !FAIL_SEND);
+    const fail = FAIL_SEND || SENT.length === FAIL_BATCH;
+    return resp(fail ? "rate limited" : "ok", !fail);
   }
   return resp("unhandled", false);
 };
@@ -110,6 +118,7 @@ async function restockedTests() {
   await run();
   check("two variants same product -> 1 grouped alert", SENT.length === 1 && SENT[0].text.includes("100 ML TESTER") && SENT[0].text.includes("30 ML TESTER"));
 
+  STOCK.o1 = { id: "o1", available: false };
   setv(P2, "o1", false); LIVE.other = ["o2"]; // tester sells out
   await run();
   check("sell-out -> no alert", SENT.length === 0);
@@ -117,6 +126,7 @@ async function restockedTests() {
 
   // Pagination-flicker fix: a seen in-stock variant whose product drops out of
   // the feed must NOT be treated as sold-out, else it re-alerts on return.
+  STOCK.o2 = { id: "o2", available: true };
   CATALOG[NAME] = [P1]; // P2 (with in-stock o2) momentarily missing from feed
   await run();
   check("restock: variant missing from feed -> not dropped", JSON.parse(env._store.get(NAME)).includes("o2"));
@@ -161,6 +171,129 @@ async function addedTests() {
   check("added: reappearing product -> no duplicate alert", SENT.length === 0);
 }
 
+async function combinedTests() {
+  const env = makeEnv();
+  const watch = "restocked-gems";
+  const arrivals = "new-arrivals";
+  const tester = V(101, "120 ML TESTER (Batch 2011)", true);
+  const vintage = { id: 10, title: "Vintage", handle: "vintage", variants: [
+    tester, V(102, "10 ML DECANT", true), V(103, "120 ML TESTER (Batch 2014)", false),
+  ] };
+  const other = { id: 20, title: "Other", handle: "other", variants: [V(201, "100 ML TESTER", true)] };
+  CATALOG = { [arrivals]: [vintage, other], [watch]: [vintage] };
+  LIVE = { vintage: ["101", "102"], other: ["201"] };
+  const tracked = (id) => JSON.parse(env._store.get(watch)).includes(String(id));
+  const run = async () => {
+    SENT = [];
+    LOOKUPS = [];
+    await runChecks(env);
+  };
+
+  await run();
+  check("seed covers both feeds once", tracked(101) && tracked(201) && !tracked(102) && SENT.length === 2);
+  CATALOG[watch] = [];
+  await run();
+  check("leaving the rotating collection changes nothing", !SENT.length && !LOOKUPS.length && tracked(101));
+
+  tester.available = false;
+  STOCK[101] = { id: 101, available: true };
+  await run();
+  check("a stale sold-out flag cannot trigger a duplicate", tracked(101));
+  STOCK[101].available = false;
+  LIVE.vintage = ["102"];
+  await run();
+  check("tester sells out outside Restocked Gems while a decant remains", !tracked(101) && !SENT.length);
+  tester.available = true;
+  await run();
+  check("the decant alone cannot confirm the tester", !tracked(101) && !SENT.length);
+  LIVE.vintage.push("101");
+  FAIL_SEND = true;
+  await run();
+  check("failed restock notification stays pending", !tracked(101) && SENT.length === 1);
+  FAIL_SEND = false;
+  await run();
+  check("restock outside Restocked Gems retries with the right batch",
+    SENT.length === 1 && SENT[0].text.includes("2011") && !SENT[0].text.includes("2014") && tracked(101));
+  CATALOG[watch] = [vintage];
+  await run();
+  check("later appearance in Restocked Gems does not alert twice", !SENT.length);
+
+  CATALOG[arrivals] = [vintage];
+  await run();
+  check("a failed lookup for a missing product preserves its state", tracked(201) && LOOKUPS.includes("201"));
+  STOCK[201] = { id: 999, available: false };
+  await run();
+  check("a mismatched lookup preserves state", tracked(201));
+  STOCK[201] = { id: 201, available: false };
+  await run();
+  check("a confirmed sell-out after disappearing from both feeds clears state", !tracked(201));
+  CATALOG[arrivals].push(other);
+  CATALOG[watch].push(other);
+  await run();
+  check("the same restock in both feeds alerts once", SENT.length === 1 && SENT[0].text.includes("Other") && tracked(201));
+
+  const listing = { id: 30, title: "New", handle: "new", variants: [V(301, "50 ML RETAIL", true)] };
+  CATALOG[arrivals].push(listing, listing);
+  CATALOG[watch].push(listing);
+  LIVE.new = ["301"];
+  FAIL_SEND = true;
+  await run();
+  check("a listing has only one notification path even when sending fails", SENT.length === 1 && SENT[0].text.includes("New Arrivals") && !tracked(301));
+  FAIL_SEND = false;
+  await run();
+  check("the listing retries without a second restock alert", SENT.length === 1 && tracked(301));
+  await run();
+  check("a new listing stays quiet after delivery", !SENT.length);
+  CATALOG[arrivals] = null;
+  CATALOG[watch] = [vintage];
+  await run();
+  check("a failed feed never triggers a scan of all missing IDs", tracked(201) && tracked(301) && !LOOKUPS.length);
+  CATALOG[arrivals] = [vintage, other, listing];
+  CATALOG[watch] = null;
+  other.variants.push(V(202, "50 ML RETAIL", true));
+  LIVE.other.push("202");
+  await run();
+  check("a new bottle on an old listing alerts even during a Restocked Gems outage",
+    SENT.length === 1 && SENT[0].text.includes("50 ML RETAIL") && tracked(202));
+}
+
+async function batchTests() {
+  const env = makeEnv();
+  const name = "restocked-gems";
+  const products = Array.from({ length: 40 }, (_, i) => ({
+    id: i, handle: `product-${i}`, title: `Bottle #${i} & friends`,
+    variants: [V(1000 + i, `100 ML TESTER (Batch ${i})`, false)],
+  }));
+  CATALOG = { [name]: products };
+  SENT = [];
+  const run = () => processRestocked(env, name, "Restocks", products);
+  await run();
+  check("an all-sold-out catalog can seed", env._store.get(name) === "[]");
+  for (const p of products) {
+    p.variants[0].available = true;
+    LIVE[p.handle] = [String(p.variants[0].id)];
+  }
+  SENT = [];
+  FAIL_BATCH = 2;
+  await run();
+  check("large restocks split into messages", SENT.length >= 2 && SENT.every((m) => m.text.length <= 4000));
+  const messages = SENT.map((m) => m.text).join("\n");
+  check("each bottle and variant appears in the batch", products.every((p) =>
+    messages.includes(`Bottle #${p.id} &amp; friends`) && messages.includes(p.variants[0].title)));
+  const failed = products.filter((p) => SENT[1].text.includes(p.variants[0].title));
+  const saved = new Set(JSON.parse(env._store.get(name)));
+  check("only successful batches count as sent", products.every((p) =>
+    saved.has(String(p.variants[0].id)) === !failed.includes(p)));
+  FAIL_BATCH = 0;
+  SENT = [];
+  await run();
+  const retried = SENT.map((m) => m.text).join("\n");
+  check("the next run retries only the failed batch", products.every((p) =>
+    retried.includes(p.variants[0].title) === failed.includes(p)));
+}
+
 await restockedTests();
 await addedTests();
+await combinedTests();
+await batchTests();
 console.log(`\nAll ${passed} checks passed.`);

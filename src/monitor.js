@@ -1,32 +1,6 @@
-// Stock monitor — core logic (runs on Node, driven by src/run.mjs from a
-// GitHub Actions cron). Pure and storage-agnostic: callers inject an `env`
-// with { STORE_BASE_URL, STATE: {get,put}, TG_BOT_TOKEN, TG_CHAT_ID }.
-//
-// Watches two Shopify collections and pushes a phone notification via a
-// Telegram bot:
-//   - new-arrivals   -> alert when a NEW product is listed.
-//   - restocked-gems -> alert when a tester/retail/partial/set variant comes
-//                       BACK IN STOCK (decants/samples/miniatures/roll-ons are
-//                       ignored). Restocks are confirmed in real time via the
-//                       storefront .js endpoint before alerting.
-//
-// Both collections are read in FULL every run (no top-pages window): products
-// can be re-listed with an old created_at and land deep in the feed, so a
-// windowed read would miss them. Running on GitHub Actions (no per-run CPU cap)
-// makes parsing the whole catalog fine — what the Cloudflare Worker's 10ms-CPU
-// free-tier limit could not do.
-//
-// State (the set of seen ids per collection) is read via env.STATE every run
-// and WRITTEN only when the set changes. A product is recorded as "seen" only
-// once its notification has actually been delivered — a failed send leaves it
-// unseen so it is retried next run instead of being silently lost.
-//
-// Required: env.STORE_BASE_URL, env.TG_BOT_TOKEN, env.TG_CHAT_ID.
-//
-// Why Telegram and not ntfy: ntfy.sh meters its free quota per *IP* ("basis":
-// "ip"), and shared egress IPs burn the daily quota via unrelated tenants so
-// every send 429s. The Telegram Bot API is keyed by bot token + chat,
-// independent of source IP, with no daily cap.
+// The store rotates products out of Restocked Gems, sometimes while a bottle
+// is still available. Check variants across both feeds. New Arrivals also
+// drives a separate, permanent record of product IDs for listing alerts.
 
 // Collection handles only; the store base URL comes from env (a secret), so the
 // target site isn't hard-coded in this repo. Both read in full (maxPages null).
@@ -44,7 +18,8 @@ const EXCLUDE_VARIANT_TYPES = [
 
 const PAGE_SIZE = 250;
 const HARD_PAGE_CAP = 60; // safety stop for full fetches (~15k items)
-const MAX_INDIVIDUAL = 8; // beyond this, send one summary instead of N pushes
+const MAX_SELL_OUT_CHECKS = 16; // bound requests if a collection returns a partial page
+const MAX_INDIVIDUAL = 8; // combine larger drops into batches
 const UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -52,7 +27,6 @@ const UA =
 // Store URLs are derived from env.STORE_BASE_URL (a secret) at runtime.
 const storeBase = (env) => (env.STORE_BASE_URL || "").replace(/\/+$/, "");
 const productUrl = (base, h) => `${base}/products/${h}`;
-const collectionUrl = (base, c) => `${base}/collections/${c}`;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -95,7 +69,8 @@ async function fetchProducts(url, maxPages) {
       headers: { "User-Agent": UA },
     });
     if (!r.ok) throw new Error(`HTTP ${r.status} for ${url} page ${page}`);
-    const batch = (await r.json()).products || [];
+    const { products: batch } = await r.json();
+    if (!Array.isArray(batch)) throw new Error(`Missing products on page ${page}`);
     if (batch.length === 0) break;
     products.push(...batch);
     if (batch.length < PAGE_SIZE) break; // last (partial) page reached the end
@@ -115,10 +90,27 @@ async function liveAvailableVariants(base, handle) {
     const r = await fetch(`${productUrl(base, handle)}.js`, { headers: { "User-Agent": UA } });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const data = await r.json();
-    return new Set((data.variants || []).filter((v) => v.available).map((v) => String(v.id)));
+    return new Set((data.variants || []).filter((v) => v.available === true).map((v) => String(v.id)));
   } catch (e) {
     console.error(`live-check failed for ${handle}: ${e}`);
     return null;
+  }
+}
+
+// When the last bottle sells, the product can disappear from both feeds.
+// Check its exact variant before treating a missing row as a sell-out.
+async function soldOut(base, id) {
+  try {
+    const r = await fetch(`${base}/variants/${id}.js`, {
+      headers: { "User-Agent": UA },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const v = await r.json();
+    return String(v.id) === id && v.available === false;
+  } catch (e) {
+    console.error(`Could not verify stock for variant ${id}: ${e}`);
+    return false;
   }
 }
 
@@ -165,22 +157,35 @@ async function sendTelegram(env, { text, url, preview = false }) {
 // ---------------------------------------------------------------------------
 // Notifications
 //
-// Each notify* function returns the Set of product-id strings whose alert was
-// actually delivered. For the summary path that's all-or-nothing (one message
-// covers the whole batch); for the per-product path it's exactly the ones that
-// succeeded. The caller records only delivered ids as seen.
+// Include every product in large drops. Only record the IDs in messages
+// Telegram accepted, so a failed batch can retry on the next run.
+async function sendBatches(env, messages) {
+  const sent = new Set();
+  let text = "";
+  let ids = [];
+  async function flush() {
+    if (await sendTelegram(env, { text })) {
+      for (const id of ids) sent.add(id);
+    }
+    text = "";
+    ids = [];
+  }
+  for (const message of messages) {
+    if (text && text.length + message.text.length + 2 > 4000) await flush();
+    text += (text ? "\n\n" : "") + message.text;
+    ids.push(message.id);
+  }
+  if (text) await flush();
+  return sent;
+}
 
-async function notifyAdded(env, collection, label, products) {
+async function notifyAdded(env, label, products) {
   const base = storeBase(env);
   if (products.length > MAX_INDIVIDUAL) {
-    const preview = products.slice(0, 5).map((p) => p.title).join(", ");
-    const ok = await sendTelegram(env, {
-      text:
-        `🛍️ <b>${products.length} new in ${esc(label)}</b>\n` +
-        `${esc(preview)} … and ${products.length - 5} more.\n` +
-        `<a href="${collectionUrl(base, collection)}">View collection</a>`,
-    });
-    return ok ? new Set(products.map((p) => String(p.id))) : new Set();
+    return sendBatches(env, products.map((p) => ({
+      id: String(p.id),
+      text: `🛍️ <a href="${productUrl(base, p.handle)}">${esc(p.title || "Product")}</a> · ${esc(label)}`,
+    })));
   }
   const results = await Promise.all(
     products.map(async (p) => {
@@ -202,46 +207,34 @@ async function notifyAdded(env, collection, label, products) {
 
 // `items` is a list of { p, v }. Group by product so a product restocking
 // several variants becomes one notification that names the variants.
-async function notifyRestocked(env, collection, label, items) {
+async function notifyRestocked(env, items) {
   const base = storeBase(env);
   const byProduct = new Map();
   for (const { p, v } of items) {
     if (!byProduct.has(p.id)) byProduct.set(p.id, { p, vs: [] });
     byProduct.get(p.id).vs.push(v);
   }
-  const groups = [...byProduct.values()];
-
-  if (groups.length > MAX_INDIVIDUAL) {
-    const preview = groups.slice(0, 5).map((g) => g.p.title).join(", ");
-    const ok = await sendTelegram(env, {
-      text:
-        `🔥 <b>${groups.length} back in stock in ${esc(label)}</b>\n` +
-        `${esc(preview)} … and ${groups.length - 5} more.\n` +
-        `<a href="${collectionUrl(base, collection)}">View collection</a>`,
-    });
-    return ok ? new Set(groups.map((g) => String(g.p.id))) : new Set();
-  }
-
-  const results = await Promise.all(
-    groups.map(async ({ p, vs }) => {
-      const names = vs.map(variantName).join(", ");
-      const prices = vs.map((v) => v.price).filter(Boolean);
-      let priceLine = "";
-      if (prices.length) {
-        const cheapest = prices.reduce((a, b) => (Number(b) < Number(a) ? b : a));
-        priceLine = prices.length === 1 ? ` · ₹${cheapest}` : ` · from ₹${cheapest}`;
-      }
-      const link = productUrl(base, p.handle || "");
-      const ok = await sendTelegram(env, {
-        text:
-          `🔥 <b><a href="${link}">${esc(p.title || "Product")}</a></b>\n` +
-          `Back in stock: ${esc(names + priceLine)}\nin ${esc(label)}`,
-        url: link,
-        preview: true,
-      });
-      return ok ? String(p.id) : null;
-    })
-  );
+  const messages = [...byProduct.values()].map(({ p, vs }) => {
+    const names = vs.map(variantName).join(", ");
+    const prices = vs.map((v) => v.price).filter(Boolean);
+    let priceLine = "";
+    if (prices.length) {
+      const cheapest = prices.reduce((a, b) => (Number(b) < Number(a) ? b : a));
+      priceLine = prices.length === 1 ? ` · ₹${cheapest}` : ` · from ₹${cheapest}`;
+    }
+    const url = productUrl(base, p.handle || "");
+    return {
+      id: String(p.id),
+      url,
+      preview: true,
+      text: `🔥 <b><a href="${url}">${esc(p.title || "Product")}</a></b>\n` +
+        `Back in stock · ${esc(names + priceLine)}`,
+    };
+  });
+  if (messages.length > MAX_INDIVIDUAL) return sendBatches(env, messages);
+  const results = await Promise.all(messages.map(async (message) =>
+    await sendTelegram(env, message) ? message.id : null
+  ));
   return new Set(results.filter(Boolean));
 }
 
@@ -250,69 +243,76 @@ async function notifyRestocked(env, collection, label, items) {
 
 async function processAdded(env, name, label, products) {
   const seen = await loadSeen(env, name);
+  const unique = new Map(products.map((p) => [String(p.id), p]));
 
   if (seen === null) {
-    const currentIds = products.map((p) => String(p.id));
+    const currentIds = [...unique.keys()];
     await saveSeen(env, name, currentIds);
     await sendTelegram(env, {
       text:
         `👀 <b>Monitoring started: ${esc(label)}</b>\n` +
         `Now tracking ${currentIds.length} products. You'll be alerted on new additions.`,
     });
-    return `[${name}] first run — seeded ${currentIds.length} products.`;
+    return { summary: `[${name}] seeded ${currentIds.length} products.`, listings: new Map() };
   }
 
-  const fresh = products.filter((p) => !seen.has(String(p.id)));
+  const fresh = [...unique.values()].filter((p) => !seen.has(String(p.id)));
   let delivered = new Set();
-  if (fresh.length) delivered = await notifyAdded(env, name, label, fresh);
+  if (fresh.length) delivered = await notifyAdded(env, label, fresh);
 
-  // `seen` is MONOTONIC for new-arrivals: once a product id is recorded we keep
-  // it forever and only ADD newly-delivered ids. We must NOT prune ids that are
-  // merely absent from this fetch — the ~5k-item feed is paginated across ~20
-  // pages of a live, changing collection, so boundary products intermittently
-  // drop out of a fetch. Pruning on absence made them re-appear as "new" and
-  // re-notify every few minutes (the duplicate-notifications bug).
+  // Products can slip between pages as the feed changes. Keep their IDs
+  // so a later appearance doesn't trigger another listing alert.
   const newSeen = new Set(seen);
   for (const id of delivered) newSeen.add(id);
   if (!setsEqual(newSeen, seen)) await saveSeen(env, name, newSeen);
 
   const failed = fresh.length - delivered.size;
-  return `[${name}] ${fresh.length} new (${delivered.size} delivered${failed ? `, ${failed} retrying` : ""}); ${products.length} in feed.`;
+  return {
+    summary: `[${name}] ${fresh.length} new (${delivered.size} delivered${failed ? `, ${failed} retrying` : ""}); ${products.length} in feed.`,
+    listings: new Map(fresh.map((p) => [String(p.id), delivered.has(String(p.id))])),
+  };
 }
 
-async function processRestocked(env, name, label, products) {
+async function processRestocked(env, name, label, products, { listings = new Map(), complete = true } = {}) {
   const base = storeBase(env);
-  // Candidate in-stock notifiable variants from the (cached) collection feed.
-  const candidates = new Map(); // variant-id -> { p, v }  (in-stock + notifiable)
-  const fetchedVariantIds = new Set(); // EVERY variant id seen in this fetch
+  const candidates = new Map();
+  const unavailable = new Set();
   for (const p of products) {
     for (const v of p.variants || []) {
-      fetchedVariantIds.add(String(v.id));
-      if (v.available && isNotifiableVariant(v)) candidates.set(String(v.id), { p, v });
+      const id = String(v.id);
+      if (v.available === false) unavailable.add(id);
+      if (v.available === true && isNotifiableVariant(v)) candidates.set(id, { p, v });
     }
   }
 
-  // Health guard: this collection always has plenty in stock. If the feed
-  // reports none (e.g. the `available` field vanished), don't wipe state.
-  if (candidates.size === 0) {
-    console.error(`[${name}] 0 in-stock notifiable variants — suspicious, skipping.`);
-    return `[${name}] 0 in-stock notifiable variants — skipped.`;
+  // A missing availability field must never reset the whole catalog.
+  if (!candidates.size && !unavailable.size) {
+    return `[${name}] no stock data available. Skipping this check.`;
   }
 
   const seen = await loadSeen(env, name);
   if (seen === null) {
+    if (!complete) return `[${name}] waiting for both feeds before seeding.`;
     await saveSeen(env, name, [...candidates.keys()]);
     await sendTelegram(env, {
       text:
         `👀 <b>Monitoring started: ${esc(label)}</b>\n` +
         `Watching for restocks of testers, retail, partials & sets ` +
-        `(decants, samples & miniatures ignored). Tracking ${candidates.size} ` +
-        `in-stock variants — you'll be alerted when more come back.`,
+        `(decants, samples, miniatures and roll-ons excluded). ` +
+        `Currently tracking ${candidates.size} in-stock variants.`,
     });
     return `[${name}] first run — seeded ${candidates.size} in-stock variants.`;
   }
 
-  const freshIds = [...candidates.keys()].filter((id) => !seen.has(id));
+  // A listing gets one new product alert. Its first set of bottles establishes
+  // the baseline. processAdded owns retries if the listing alert failed.
+  const newSeen = new Set(seen);
+  const freshIds = [];
+  for (const [id, { p }] of candidates) {
+    const listed = listings.get(String(p.id));
+    if (listed === true) newSeen.add(id);
+    else if (listed === undefined && !seen.has(id)) freshIds.push(id);
+  }
 
   // Confirm candidate restocks in real time (.js), one fetch per product.
   const byHandle = new Map();
@@ -321,43 +321,49 @@ async function processRestocked(env, name, label, products) {
     if (!byHandle.has(p.handle)) byHandle.set(p.handle, []);
     byHandle.get(p.handle).push(id);
   }
-  const confirmedIds = new Set();
   const confirmed = [];
   for (const [handle, ids] of byHandle) {
     const live = await liveAvailableVariants(base, handle);
     if (live === null) continue; // couldn't confirm — retry next run
     for (const id of ids) {
       if (live.has(id)) {
-        confirmedIds.add(id);
         confirmed.push(candidates.get(id));
       }
     }
   }
 
   let delivered = new Set(); // product-id strings whose alert was delivered
-  if (confirmed.length) delivered = await notifyRestocked(env, name, label, confirmed);
+  if (confirmed.length) delivered = await notifyRestocked(env, confirmed);
 
-  // Rebuild seen. Keep a previously-seen variant if it's still an in-stock
-  // candidate, OR if it's entirely ABSENT from this fetch — absence means a
-  // pagination miss on this changing feed, not a sell-out, and dropping it
-  // would make it re-alert as a "restock" when it reappears. Only drop a
-  // variant that IS present in the fetch but is no longer an in-stock candidate
-  // (a genuine sell-out) — so it correctly re-alerts when it actually restocks.
-  // Newly confirmed variants are added only if their alert delivered.
-  const newSeen = new Set();
-  for (const id of seen) {
-    if (candidates.has(id) || !fetchedVariantIds.has(id)) newSeen.add(id);
+  // A cached feed can lag behind a sale or a restock. Verify negative
+  // changes too, including disagreements between the two collections.
+  const possibleSales = [...seen].filter((id) =>
+    unavailable.has(id) || (complete && !candidates.has(id))
+  );
+  // Rotate the starting point every two minutes so repeatedly failed lookups
+  // cannot block the rest of a large batch.
+  const count = Math.min(possibleSales.length, MAX_SELL_OUT_CHECKS);
+  const start = Math.floor(Date.now() / 120_000) * MAX_SELL_OUT_CHECKS;
+  for (let i = 0; i < count; i++) {
+    const id = possibleSales[(start + i) % possibleSales.length];
+    if (await soldOut(base, id)) newSeen.delete(id);
   }
+  if (possibleSales.length > count) {
+    console.warn(`[${name}] ${possibleSales.length - count} stock checks deferred.`);
+  }
+
   let deliveredVariants = 0;
-  for (const id of confirmedIds) {
-    if (delivered.has(String(candidates.get(id).p.id))) {
+  for (const { p, v } of confirmed) {
+    if (delivered.has(String(p.id))) {
+      const id = String(v.id);
       newSeen.add(id);
       deliveredVariants++;
+      console.log(`[${name}] Telegram accepted restock for variant ${id}.`);
     }
   }
   if (!setsEqual(newSeen, seen)) await saveSeen(env, name, newSeen);
 
-  return `[${name}] ${confirmed.length} confirmed restock(s) (${deliveredVariants} delivered); ${candidates.size} in stock; ${freshIds.length} candidate(s).`;
+  return `[${name}] ${confirmed.length} confirmed restock(s) (${deliveredVariants} delivered); ${candidates.size} in stock; ${freshIds.length} candidate(s); ${possibleSales.length} possible sell-out(s).`;
 }
 
 // ---------------------------------------------------------------------------
@@ -370,22 +376,32 @@ async function runChecks(env) {
     return "STORE_BASE_URL not set.";
   }
   const log = [];
+  const feeds = new Map();
   for (const c of COLLECTIONS) {
-    const label = titleCase(c.name);
-    let products;
     try {
-      products = await fetchProducts(`${base}/collections/${c.name}/products.json`, c.maxPages);
+      const products = await fetchProducts(`${base}/collections/${c.name}/products.json`, c.maxPages);
+      if (c.mode === "added" && !products.length) throw new Error("empty product feed");
+      feeds.set(c.mode, products);
     } catch (e) {
       log.push(`[${c.name}] fetch failed: ${e}`);
       console.error(log[log.length - 1]);
-      continue;
     }
-    if (products.length === 0) {
-      log.push(`[${c.name}] 0 products — skipped (transient?).`);
-      continue;
-    }
-    const fn = c.mode === "restocked" ? processRestocked : processAdded;
-    log.push(await fn(env, c.name, label, products));
+  }
+
+  const added = COLLECTIONS.find((c) => c.mode === "added");
+  const restocked = COLLECTIONS.find((c) => c.mode === "restocked");
+  const arrivals = feeds.get("added");
+  let listings = new Map();
+  if (arrivals) {
+    const result = await processAdded(env, added.name, titleCase(added.name), arrivals);
+    log.push(result.summary);
+    listings = result.listings;
+  }
+  if (feeds.size) {
+    const products = [...(arrivals || []), ...(feeds.get("restocked") || [])];
+    log.push(await processRestocked(env, restocked.name, "Restocks", products, {
+      listings, complete: feeds.size === COLLECTIONS.length,
+    }));
   }
   const out = log.join("\n");
   console.log(out);
