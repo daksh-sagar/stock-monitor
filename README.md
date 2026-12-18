@@ -1,40 +1,50 @@
 # Stock monitor
 
-A GitHub Actions workflow checks two Shopify collections every few minutes and
-sends Telegram alerts for new listings and restocks. An external cron service
-triggers the workflow through the `workflow_dispatch` API.
+A GitHub Actions workflow checks the full Shopify catalog for new listings
+and restocks. It sends alerts through Telegram. An external cron service
+triggers the workflow every two minutes through the `workflow_dispatch` API.
 
 ## How it works
 
-The monitor reads every page of **New Arrivals** and **Restocked Gems**. A
-product can appear deep in either feed, and the store can remove it from
-Restocked Gems while it is still available.
+The monitor reads every page of `/products.json`, including sold-out products.
+A bottle can trigger a restock alert even if the store never adds it to
+**Restocked Gems**. Each page holds up to 250 products. The monitor waits
+half a second between pages and retries transient failures up to twice,
+honoring `Retry-After` when the store sends it.
 
-- **New listings.** The monitor sends one alert per new product ID in New
-  Arrivals. It keeps those IDs in `state/new-arrivals.json` even when a product
-  leaves the collection. The bottles on a new listing count as its initial
-  stock, so they don't trigger a second alert.
-- **Restocks.** The monitor checks individual variants across both feeds.
-  `state/restocked-gems.json` records the in-stock variants it already knows
-  about. It ignores decants, samples, miniatures and roll-ons. A new bottle
-  size or batch on an existing listing can trigger an alert.
-- **Sell-outs.** If either feed shows a tracked variant as sold out, or the
-  variant disappears from both feeds, the monitor checks `/variants/<id>.js`.
-  It removes the ID only when the store confirms that exact variant is
-  unavailable. Failed lookups leave the saved state intact. Each run checks
-  up to 16 possible sell-outs and rotates through larger batches.
-- **Confirmation and delivery.** Before sending a restock alert, the monitor
-  checks the exact variant on `/products/<handle>.js`. It groups variants by
-  product and lists every product in larger batches. If Telegram rejects a
-  message, the monitor retries on the next check if the items are still
-  available. The Actions log records the variant IDs Telegram accepted.
+- **New listings.** A new product ID triggers one alert when the storefront
+  confirms at least one variant is available. The monitor remembers the ID
+  in `state/new-arrivals.json` and records the available bottles so the
+  listing doesn't also trigger a restock alert.
+- **Restocks.** The monitor checks individual variants, including new sizes
+  and batches on existing listings. It ignores decants, samples, miniatures
+  and roll-ons for restock alerts. It checks `/products/<handle>.js` before
+  sending a notification so hidden listings and unavailable bottles stay quiet.
+- **Sell-outs.** If a tracked variant appears sold out or disappears from a
+  complete scan, the monitor checks `/variants/<id>.js`. It removes the ID
+  from `state/restocked-gems.json` only after the store confirms that exact
+  variant is unavailable. Each run checks up to 16 possible sell-outs and
+  rotates through larger batches.
+- **Delivery.** The monitor groups restocked variants by product and lists
+  every product in larger batches. If Telegram rejects a message, the monitor
+  retries on the next check if the items are still available. The Actions
+  log records the variant IDs for restock alerts Telegram accepted.
 
-The first run saves the current stock and sends a startup message for each
-collection. Later runs commit sorted IDs only when they change. A full
-sell-out and restock between checks can go undetected.
+### When a scan fails
+
+The monitor discards an incomplete catalog scan and tries **New Arrivals**
+and **Restocked Gems**. Both sources use the same saved IDs. During a catalog
+outage, only products in the fallback collections can trigger alerts. If
+neither source returns usable data, the run fails and keeps the previous
+state. The next run starts with the full catalog again.
+
+A complete catalog scan must finish before the first run can save a baseline.
+It sends two startup messages and skips alerts for existing stock. Later
+runs commit sorted IDs only when they change. Stock changes that happen
+entirely between checks can go undetected.
 
 > **Why GitHub Actions (and not a Cloudflare Worker)?** Reading the *whole*
-> ~5k-item collection needs more CPU than the Workers Free plan allows (10 ms
+> catalog needs more CPU than the Workers Free plan allows (10 ms
 > per invocation — the run was killed mid-parse). GitHub Actions runners have no
 > per-run CPU cap.
 >
@@ -109,12 +119,13 @@ cadence. Use any free cron service (e.g. [cron-job.com](https://cron-job.com)):
   ```
 - **Run it on demand in CI:** Actions tab → *Stock monitor* → **Run
   workflow** (or `gh workflow run monitor.yml`).
-- **Logs:** the Actions tab; each run prints a one-line status per collection.
+- **Logs.** The Actions tab shows `[catalog]` or `[fallback]` and separate
+  summaries for listings and restocks.
 - **Change frequency:** adjust the schedule in the external cron service
   (no 5-minute floor — dispatch can fire as often as you like).
 - **Change which SKU types alert:** edit `EXCLUDE_VARIANT_TYPES` in
   `src/monitor.js`.
-- **Reset a collection:** delete `state/<name>.json` (`new-arrivals` or
+- **Reset a tracker.** Delete `state/<name>.json` (`new-arrivals` or
   `restocked-gems`) and commit. The next complete run saves a fresh baseline
   and sends a startup message.
 

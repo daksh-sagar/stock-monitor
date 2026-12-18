@@ -1,13 +1,9 @@
-// The store rotates products out of Restocked Gems, sometimes while a bottle
-// is still available. Check variants across both feeds. New Arrivals also
-// drives a separate, permanent record of product IDs for listing alerts.
+import { setTimeout as sleep } from "node:timers/promises";
 
-// Collection handles only; the store base URL comes from env (a secret), so the
-// target site isn't hard-coded in this repo. Both read in full (maxPages null).
-const COLLECTIONS = [
-  { name: "new-arrivals", maxPages: null, mode: "added" }, // ~5k items; can land deep
-  { name: "restocked-gems", maxPages: null, mode: "restocked" },
-];
+// Keep the original state keys so catalog and fallback runs share history.
+const LISTINGS = "new-arrivals";
+const RESTOCKS = "restocked-gems";
+const COLLECTIONS = [LISTINGS, RESTOCKS];
 
 // Variant types we IGNORE for restock alerts (small try-size formats). Matched
 // case-insensitively as a substring of the variant name. "DECAANT" covers a
@@ -17,8 +13,10 @@ const EXCLUDE_VARIANT_TYPES = [
 ];
 
 const PAGE_SIZE = 250;
-const HARD_PAGE_CAP = 60; // safety stop for full fetches (~15k items)
-const MAX_SELL_OUT_CHECKS = 16; // bound requests if a collection returns a partial page
+const HARD_PAGE_CAP = 60;
+const PAGE_DELAY_MS = 500;
+const PAGE_ATTEMPTS = 3;
+const MAX_SELL_OUT_CHECKS = 16; // bound requests if a feed returns a partial page
 const MAX_INDIVIDUAL = 8; // combine larger drops into batches
 const UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
@@ -30,10 +28,6 @@ const productUrl = (base, h) => `${base}/products/${h}`;
 
 // ---------------------------------------------------------------------------
 // Helpers
-
-function titleCase(name) {
-  return name.split("-").map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
-}
 
 function variantName(v) {
   return v.option1 || v.title || "?";
@@ -60,26 +54,96 @@ function setsEqual(a, b) {
   return true;
 }
 
-async function fetchProducts(url, maxPages) {
-  const limit = maxPages == null ? HARD_PAGE_CAP : maxPages;
-  const products = [];
-  let page = 1;
-  for (; page <= limit; page++) {
-    const r = await fetch(`${url}?limit=${PAGE_SIZE}&page=${page}`, {
-      headers: { "User-Agent": UA },
-    });
-    if (!r.ok) throw new Error(`HTTP ${r.status} for ${url} page ${page}`);
-    const { products: batch } = await r.json();
-    if (!Array.isArray(batch)) throw new Error(`Missing products on page ${page}`);
-    if (batch.length === 0) break;
-    products.push(...batch);
-    if (batch.length < PAGE_SIZE) break; // last (partial) page reached the end
+function retryDelay(response, attempt) {
+  const value = response?.headers?.get("retry-after");
+  const backoff = 1000 * 2 ** attempt;
+  if (!value) return backoff;
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return Math.max(backoff, ms || 0);
+}
+
+async function fetchPage(url, page, pause) {
+  for (let attempt = 0; attempt < PAGE_ATTEMPTS; attempt++) {
+    let response;
+    try {
+      response = await fetch(`${url}?limit=${PAGE_SIZE}&page=${page}`, {
+        headers: { "User-Agent": UA },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const { products } = await response.json();
+      if (!Array.isArray(products) || products.some((p) =>
+        !p?.id || !p.handle || !Array.isArray(p.variants) ||
+        p.variants.some((v) => !v?.id || typeof v.available !== "boolean")
+      )) throw new Error("invalid product or variant data");
+      return products;
+    } catch (error) {
+      const status = response?.status;
+      const retryable = !status || response.ok || status === 408 || status === 429 || status >= 500;
+      if (!retryable || attempt + 1 === PAGE_ATTEMPTS) {
+        throw new Error(`page ${page} failed (${error.message})`);
+      }
+      const delay = retryDelay(response, attempt);
+      console.warn(`[fetch] retrying page ${page} in ${delay} ms (${error.message})`);
+      await pause(delay);
+    }
   }
-  // We stopped on the page cap with a still-full last page -> likely truncated.
-  if (page > limit && maxPages == null) {
-    console.warn(`[fetch] hit HARD_PAGE_CAP=${limit} for ${url}; collection may be truncated — raise the cap.`);
+}
+
+async function fetchProducts(url, pause) {
+  const products = new Map();
+  for (let page = 1; page <= HARD_PAGE_CAP; page++) {
+    if (page > 1) await pause(PAGE_DELAY_MS);
+    const batch = await fetchPage(url, page, pause);
+    const previousSize = products.size;
+    for (const { id, title, handle, variants } of batch) {
+      products.set(String(id), { id, title, handle, variants });
+    }
+    if (batch.length < PAGE_SIZE) return [...products.values()];
+    if (products.size === previousSize) throw new Error(`page ${page} repeated earlier products`);
   }
-  return products;
+  throw new Error(`reached the ${HARD_PAGE_CAP}-page limit before the end of the feed`);
+}
+
+async function readInventory(env) {
+  const base = storeBase(env);
+  const pause = env.sleep || sleep;
+  const tracked = await loadSeen(env, RESTOCKS);
+  try {
+    const products = await fetchProducts(`${base}/products.json`, pause);
+    if (!products.length) throw new Error("empty catalog");
+    // A short page can end a scan early. Sold-out products normally stay in
+    // this feed, so count variant IDs regardless of current availability.
+    if (tracked?.size > PAGE_SIZE) {
+      const present = new Set(products.flatMap((p) => p.variants.map((v) => String(v.id))));
+      const missing = [...tracked].filter((id) => !present.has(id)).length;
+      if (missing > tracked.size / 2) throw new Error(`catalog missing ${missing} tracked variants`);
+    }
+    return { products, source: "catalog", complete: true };
+  } catch (error) {
+    console.warn(`[catalog] ${error.message}. Checking fallback collections.`);
+  }
+
+  const feeds = [];
+  for (const name of COLLECTIONS) {
+    try {
+      await pause(PAGE_DELAY_MS);
+      const products = await fetchProducts(`${base}/collections/${name}/products.json`, pause);
+      if (name === LISTINGS && !products.length) throw new Error("empty listings feed");
+      feeds.push(products);
+    } catch (error) {
+      console.warn(`[${name}] ${error.message}`);
+    }
+  }
+  const products = feeds.flat();
+  if (!products.length) throw new Error("No usable catalog or fallback products. Retaining saved stock.");
+  if (tracked === null || await loadSeen(env, LISTINGS) === null) {
+    throw new Error("A full catalog scan is required to initialize monitoring.");
+  }
+  return { products, source: "fallback", complete: feeds.length === COLLECTIONS.length };
 }
 
 // Real-time set of in-stock variant-id strings from the storefront .js endpoint
@@ -87,7 +151,12 @@ async function fetchProducts(url, maxPages) {
 // the caller can retry next run rather than act on a guess.
 async function liveAvailableVariants(base, handle) {
   try {
-    const r = await fetch(`${productUrl(base, handle)}.js`, { headers: { "User-Agent": UA } });
+    const r = await fetch(`${productUrl(base, handle)}.js`, {
+      headers: { "User-Agent": UA },
+      signal: AbortSignal.timeout(5000),
+    });
+    // The catalog can still include products hidden from the storefront.
+    if (r.status === 404) return new Set();
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const data = await r.json();
     return new Set((data.variants || []).filter((v) => v.available === true).map((v) => String(v.id)));
@@ -97,7 +166,7 @@ async function liveAvailableVariants(base, handle) {
   }
 }
 
-// When the last bottle sells, the product can disappear from both feeds.
+// A product may disappear from a feed when the last bottle sells.
 // Check its exact variant before treating a missing row as a sell-out.
 async function soldOut(base, id) {
   try {
@@ -243,7 +312,15 @@ async function notifyRestocked(env, items) {
 
 async function processAdded(env, name, label, products) {
   const seen = await loadSeen(env, name);
-  const unique = new Map(products.map((p) => [String(p.id), p]));
+  const unique = new Map();
+  for (const p of products) {
+    const id = String(p.id);
+    const existing = unique.get(id);
+    // The fallback feeds can disagree. Let the product page decide which
+    // of the available variants should appear in a new listing alert.
+    if (existing) unique.set(id, { ...p, variants: [...existing.variants, ...p.variants] });
+    else unique.set(id, p);
+  }
 
   if (seen === null) {
     const currentIds = [...unique.keys()];
@@ -256,9 +333,21 @@ async function processAdded(env, name, label, products) {
     return { summary: `[${name}] seeded ${currentIds.length} products.`, listings: new Map() };
   }
 
-  const fresh = [...unique.values()].filter((p) => !seen.has(String(p.id)));
-  let delivered = new Set();
-  if (fresh.length) delivered = await notifyAdded(env, label, fresh);
+  // Check that each new listing is actually for sale. The catalog also
+  // includes sold-out products and some handles that return a 404.
+  const listings = new Map(); // product ID -> variant IDs included in the listing alert
+  const fresh = [];
+  for (const [id, p] of unique) {
+    if (seen.has(id) || !p.variants.some((v) => v.available)) continue;
+    const live = await liveAvailableVariants(storeBase(env), p.handle);
+    const available = p.variants.filter((v) => v.available && live?.has(String(v.id)));
+    listings.set(id, new Set(available.map((v) => String(v.id))));
+    if (available.length) fresh.push({ ...p, variants: available });
+  }
+  const delivered = fresh.length ? await notifyAdded(env, label, fresh) : new Set();
+  for (const [id, ids] of listings) {
+    if (!delivered.has(id)) ids.clear();
+  }
 
   // Products can slip between pages as the feed changes. Keep their IDs
   // so a later appearance doesn't trigger another listing alert.
@@ -269,7 +358,7 @@ async function processAdded(env, name, label, products) {
   const failed = fresh.length - delivered.size;
   return {
     summary: `[${name}] ${fresh.length} new (${delivered.size} delivered${failed ? `, ${failed} retrying` : ""}); ${products.length} in feed.`,
-    listings: new Map(fresh.map((p) => [String(p.id), delivered.has(String(p.id))])),
+    listings,
   };
 }
 
@@ -292,7 +381,7 @@ async function processRestocked(env, name, label, products, { listings = new Map
 
   const seen = await loadSeen(env, name);
   if (seen === null) {
-    if (!complete) return `[${name}] waiting for both feeds before seeding.`;
+    if (!complete) return `[${name}] waiting for a complete stock snapshot.`;
     await saveSeen(env, name, [...candidates.keys()]);
     await sendTelegram(env, {
       text:
@@ -304,14 +393,14 @@ async function processRestocked(env, name, label, products, { listings = new Map
     return `[${name}] first run — seeded ${candidates.size} in-stock variants.`;
   }
 
-  // A listing gets one new product alert. Its first set of bottles establishes
-  // the baseline. processAdded owns retries if the listing alert failed.
+  // A listing gets one alert. An empty set reserves it for processAdded
+  // to retry if the live check or delivery failed.
   const newSeen = new Set(seen);
   const freshIds = [];
   for (const [id, { p }] of candidates) {
     const listed = listings.get(String(p.id));
-    if (listed === true) newSeen.add(id);
-    else if (listed === undefined && !seen.has(id)) freshIds.push(id);
+    if (listed?.has(id)) newSeen.add(id);
+    else if (!listed && !seen.has(id)) freshIds.push(id);
   }
 
   // Confirm candidate restocks in real time (.js), one fetch per product.
@@ -335,8 +424,7 @@ async function processRestocked(env, name, label, products, { listings = new Map
   let delivered = new Set(); // product-id strings whose alert was delivered
   if (confirmed.length) delivered = await notifyRestocked(env, confirmed);
 
-  // A cached feed can lag behind a sale or a restock. Verify negative
-  // changes too, including disagreements between the two collections.
+  // Confirm potential sales, including conflicting flags in the fallback feeds.
   const possibleSales = [...seen].filter((id) =>
     unavailable.has(id) || (complete && !candidates.has(id))
   );
@@ -363,7 +451,9 @@ async function processRestocked(env, name, label, products, { listings = new Map
   }
   if (!setsEqual(newSeen, seen)) await saveSeen(env, name, newSeen);
 
-  return `[${name}] ${confirmed.length} confirmed restock(s) (${deliveredVariants} delivered); ${candidates.size} in stock; ${freshIds.length} candidate(s); ${possibleSales.length} possible sell-out(s).`;
+  return `[${name}] ${confirmed.length} confirmed restock(s) (${deliveredVariants} delivered); ` +
+    `${newSeen.size} tracked; ${candidates.size} listed in stock; ` +
+    `${freshIds.length} candidate(s); ${possibleSales.length} possible sell-out(s).`;
 }
 
 // ---------------------------------------------------------------------------
@@ -375,34 +465,15 @@ async function runChecks(env) {
     console.error("STORE_BASE_URL is not set; cannot fetch.");
     return "STORE_BASE_URL not set.";
   }
-  const log = [];
-  const feeds = new Map();
-  for (const c of COLLECTIONS) {
-    try {
-      const products = await fetchProducts(`${base}/collections/${c.name}/products.json`, c.maxPages);
-      if (c.mode === "added" && !products.length) throw new Error("empty product feed");
-      feeds.set(c.mode, products);
-    } catch (e) {
-      log.push(`[${c.name}] fetch failed: ${e}`);
-      console.error(log[log.length - 1]);
-    }
-  }
-
-  const added = COLLECTIONS.find((c) => c.mode === "added");
-  const restocked = COLLECTIONS.find((c) => c.mode === "restocked");
-  const arrivals = feeds.get("added");
-  let listings = new Map();
-  if (arrivals) {
-    const result = await processAdded(env, added.name, titleCase(added.name), arrivals);
-    log.push(result.summary);
-    listings = result.listings;
-  }
-  if (feeds.size) {
-    const products = [...(arrivals || []), ...(feeds.get("restocked") || [])];
-    log.push(await processRestocked(env, restocked.name, "Restocks", products, {
-      listings, complete: feeds.size === COLLECTIONS.length,
-    }));
-  }
+  const { products, source, complete } = await readInventory(env);
+  const added = await processAdded(env, LISTINGS, "New Arrivals", products);
+  const log = [
+    `[${source}] ${products.length} products scanned.`,
+    added.summary,
+    await processRestocked(env, RESTOCKS, "Restocks", products, {
+      listings: added.listings, complete,
+    }),
+  ];
   const out = log.join("\n");
   console.log(out);
   return out;
